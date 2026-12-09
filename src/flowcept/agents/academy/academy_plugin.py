@@ -1005,6 +1005,14 @@ def openai_chat(
 
     choice = response.choices[0]
     text = choice.message.content or ""
+    # OpenAI-compatible servers (DeepSeek, vLLM, Ollama, ...) return the
+    # model's reasoning beside the content; OpenAI itself does not.
+    _extra = getattr(choice.message, "model_extra", None) or {}
+    reasoning_text = (
+        getattr(choice.message, "reasoning_content", None) or _extra.get("reasoning_content") or _extra.get("reasoning")
+    )
+    if not isinstance(reasoning_text, str):
+        reasoning_text = None
     usage = response.usage or {}
 
     # Detailed token breakdown (available on newer API versions)
@@ -1062,6 +1070,7 @@ def openai_chat(
             "tool_choice": tool_choice,
             # --- response ---
             "text": text,
+            **({"thinking_text": reasoning_text} if reasoning_text else {}),
             "finish_reason": choice.finish_reason,
             "tool_calls": tool_calls,
             "system_fingerprint": getattr(response, "system_fingerprint", None),
@@ -1475,6 +1484,10 @@ def _process_llm_call(interceptor: AcademyInterceptor, payload: dict, call_type:
     elif call_type == "chat_completion":
         response_text = payload.get("text", "")
         generated["response_text"] = response_text
+        # Extended-thinking text from FlowceptAnthropicClient / anthropic_chat,
+        # stored under the same key the other framework plugins use.
+        if payload.get("thinking_text"):
+            generated["thinking_text"] = payload["thinking_text"]
 
         # Try to parse JSON embedded in the response text.
         parsed_inline: dict | None = None

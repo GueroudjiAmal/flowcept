@@ -26,6 +26,7 @@ from typing import Any
 
 from flowcept.agents.harness.config import Config
 from flowcept.agents.harness.events import HarnessEvent
+from flowcept.agents.harness.reasoning import extract_reasoning, transcript_turn_reasoning
 from flowcept.agents.harness.recorder import Recorder
 from flowcept.agents.harness.runtime import log_error, project_dir_from_env, read_stdin_json, run_capture
 from flowcept.agents.harness.vocab import EventKind
@@ -157,6 +158,42 @@ def to_event(payload: dict[str, Any]) -> HarnessEvent | None:
     return event
 
 
+def attach_reasoning(event: HarnessEvent, payload: dict[str, Any], wait_s: float = 0.0) -> None:
+    """Fill ``event.reasoning`` for a turn or subagent that just finished.
+
+    Hook payloads do not carry thinking blocks, so the reasoning comes from the
+    session transcript the payload points at (``agent_transcript_path`` for a
+    subagent). A payload that *does* carry reasoning -- a future CLI version,
+    or a wrapper that injects it -- wins.
+    """
+    if event.kind not in (EventKind.TURN_END, EventKind.SUBAGENT_STOP):
+        return
+    inline = _first(payload, "reasoning", "thinking", "last_assistant_reasoning")
+    if isinstance(inline, str) and inline.strip():
+        event.reasoning = inline
+        return
+    if inline is not None:
+        event.reasoning = extract_reasoning(inline)
+        if event.reasoning:
+            return
+
+    # The hook can fire before the transcript holds the turn's last entries;
+    # the final assistant text in the payload says what to wait for.
+    if event.kind == EventKind.SUBAGENT_STOP:
+        text, redacted = transcript_turn_reasoning(
+            payload.get("agent_transcript_path"),
+            subagent=True,
+            expect_text=event.response,
+            wait_s=wait_s,
+        )
+    else:
+        text, redacted = transcript_turn_reasoning(
+            payload.get("transcript_path"), expect_text=event.response, wait_s=wait_s
+        )
+    event.reasoning = text
+    event.reasoning_redacted = redacted or None
+
+
 def _raw_for(kind: str, payload: dict[str, Any]) -> dict[str, Any] | None:
     """Keep the raw payload only for events whose fields we do not fully model.
 
@@ -173,6 +210,12 @@ def handle(payload: dict[str, Any], config: Config) -> list[dict[str, Any]]:
     event = to_event(payload)
     if event is None:
         return []
+    if config.capture_reasoning:
+        # Only on Stop/SubagentStop, and only when wanted: it reads the
+        # transcript tail, which no other hook needs to do.
+        # Bounded well inside the hook watchdog (``timeout_ms``) so waiting
+        # for the transcript can never cost the turn record itself.
+        attach_reasoning(event, payload, wait_s=min(0.8, config.timeout_ms * 0.4 / 1000.0))
     recorder = Recorder(config, on_error=lambda msg: log_error(config, msg))
     return recorder.record(event)
 

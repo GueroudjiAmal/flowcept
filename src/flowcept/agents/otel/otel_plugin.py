@@ -35,6 +35,7 @@ from typing import Any
 
 from flowcept.agents.harness.config import Config, load_config
 from flowcept.agents.harness.events import HarnessEvent
+from flowcept.agents.harness.reasoning import extract_reasoning_detail
 from flowcept.agents.harness.recorder import Recorder
 from flowcept.agents.harness.vocab import EventKind
 
@@ -127,6 +128,8 @@ def span_to_event(span: dict[str, Any], *, harness: str = "otel") -> HarnessEven
         if full in attributes
     }
 
+    reasoning, reasoning_redacted = (None, 0) if kind != EventKind.LLM_CALL else _span_reasoning(attributes)
+
     started = _nanos_to_seconds(span.get("start_time") or span.get("startTimeUnixNano"))
     ended = _nanos_to_seconds(span.get("end_time") or span.get("endTimeUnixNano"))
 
@@ -144,6 +147,8 @@ def span_to_event(span: dict[str, Any], *, harness: str = "otel") -> HarnessEven
         model=_attr(attributes, "gen_ai.request.model", "gen_ai.response.model", "llm.model_name"),
         prompt=_as_text(_attr(attributes, "gen_ai.prompt", "gen_ai.input.messages", "input.value")),
         response=_as_text(_attr(attributes, "gen_ai.completion", "gen_ai.output.messages", "output.value")),
+        reasoning=reasoning,
+        reasoning_redacted=reasoning_redacted or None,
         tool_name=tool_name or span.get("name"),
         tool_use_id=_attr(attributes, "gen_ai.tool.call.id", "tool.call.id") or _span_id(span),
         tool_input=_as_json(_attr(attributes, "gen_ai.tool.call.arguments", "tool.arguments", "input.value")),
@@ -154,6 +159,31 @@ def span_to_event(span: dict[str, Any], *, harness: str = "otel") -> HarnessEven
         agent_name=_attr(attributes, "gen_ai.agent.name", "agent.name"),
         agent_ref=_attr(attributes, "gen_ai.agent.id", "agent.id"),
     )
+
+
+#: Flat attributes some instrumentations use for reasoning text.
+REASONING_KEYS = ("gen_ai.reasoning.content", "gen_ai.reasoning", "gen_ai.response.reasoning", "llm.reasoning")
+
+
+def _span_reasoning(attributes: dict[str, Any]) -> tuple[str | None, int]:
+    """Reasoning on a model span.
+
+    The GenAI semantic conventions put it in ``gen_ai.output.messages`` as a
+    ``{"type": "reasoning", "content": ...}`` part; some instrumentations use a
+    flat attribute instead, which wins when present.
+    """
+    flat = _attr(attributes, *REASONING_KEYS)
+    if isinstance(flat, str) and flat.strip():
+        text, redacted = extract_reasoning_detail(flat)
+        return (text or flat), redacted
+    for key in ("gen_ai.output.messages", "gen_ai.completion", "output.value"):
+        value = attributes.get(key)
+        if value is None:
+            continue
+        text, redacted = extract_reasoning_detail(value)
+        if text or redacted:
+            return text, redacted
+    return None, 0
 
 
 def _provider_notice(event: HarnessEvent, attributes: dict[str, Any]) -> HarnessEvent | None:

@@ -62,6 +62,7 @@ class Config:
         "campaign_id",
         "campaign_scope",
         "capture_prompts",
+        "capture_reasoning",
         "capture_telemetry",
         "capture_tool_results",
         "content_mode",
@@ -93,6 +94,9 @@ class Config:
         redact: bool = True,
         capture_telemetry: bool = False,
         capture_prompts: bool = True,
+        #: Record the model's visible reasoning ("thinking") on turn and
+        #: LLM-call tasks. Off -> only its size and digest are kept.
+        capture_reasoning: bool = True,
         capture_tool_results: bool = True,
         #: Link every emitted turn/tool/LLM task back to a task or agent from
         #: another capture system (stamped as ``source_agent_id``). A
@@ -115,6 +119,7 @@ class Config:
         self.redact = redact
         self.capture_telemetry = capture_telemetry
         self.capture_prompts = capture_prompts
+        self.capture_reasoning = capture_reasoning
         self.capture_tool_results = capture_tool_results
         self.source_agent_id = source_agent_id
         self.online = online
@@ -168,6 +173,7 @@ def load_config() -> Config:
         redact=_env_bool("REDACT", True),
         capture_telemetry=_env_bool("TELEMETRY", False),
         capture_prompts=_env_bool("CAPTURE_PROMPTS", True),
+        capture_reasoning=_env_bool("CAPTURE_REASONING", True),
         capture_tool_results=_env_bool("CAPTURE_TOOL_RESULTS", True),
         source_agent_id=_env("SOURCE_AGENT_ID"),
         online=_env_bool("ONLINE", False),

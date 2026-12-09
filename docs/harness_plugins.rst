@@ -19,8 +19,11 @@ modules live beside it under ``flowcept/agents/``:
    * - Claude Code
      - ``plugins/flowcept`` (Claude Code plugin), or hooks in ``settings.json``
        (adapter: ``flowcept.agents.claude_code``)
-   * - Codex CLI, Gemini CLI, Cursor, OpenCode
+   * - Codex CLI, Gemini CLI, Cursor
      - ``flowcept.agents.cli_harness`` — one JSON profile per harness
+   * - OpenCode
+     - ``cli_harness/opencode/flowcept.js`` bridge plugin + the ``opencode``
+       profile (OpenCode loads plugins rather than running hooks)
    * - Anything emitting OpenTelemetry GenAI spans
      - ``flowcept.agents.otel`` span exporter
        (``pip install "flowcept[harness_otel]"``)
@@ -76,6 +79,39 @@ harness's event names to normalized ones, and a map from its payload fields
 to Flowcept's. Adding a harness means adding a file, not writing code.
 ``--profile`` also accepts a filesystem path, so a profile can live outside
 the package while you iterate on it.
+
+**Codex CLI.** Codex reads ``hooks.json`` in ``$CODEX_HOME`` (default
+``~/.codex``) and asks you to trust new hooks once in its interface:
+
+.. code-block:: json
+
+   {"hooks": {
+     "SessionStart":     [{"hooks": [{"type": "command", "command": "flowcept-harness hook --harness codex --profile codex --event SessionStart"}]}],
+     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "flowcept-harness hook --harness codex --profile codex --event UserPromptSubmit"}]}],
+     "PreToolUse":       [{"hooks": [{"type": "command", "command": "flowcept-harness hook --harness codex --profile codex --event PreToolUse"}]}],
+     "PostToolUse":      [{"hooks": [{"type": "command", "command": "flowcept-harness hook --harness codex --profile codex --event PostToolUse"}]}],
+     "Stop":             [{"hooks": [{"type": "command", "command": "flowcept-harness hook --harness codex --profile codex --event Stop"}]}]
+   }}
+
+Set ``model_reasoning_summary = "detailed"`` (or ``"auto"``) in Codex's
+``config.toml`` so its reasoning summaries are available to capture.
+
+**Gemini CLI.** Add the same command, with ``--harness gemini_cli --profile
+gemini``, under ``hooks`` in ``~/.gemini/settings.json`` for the
+``SessionStart``, ``BeforeAgent``, ``BeforeTool``, ``AfterTool``,
+``AfterAgent`` and ``SessionEnd`` events.
+
+**OpenCode.** OpenCode loads JavaScript plugins instead of running hook
+commands, so Flowcept ships a bridge plugin. ``flowcept-harness install
+--harness opencode`` prints the command that links it into a project:
+
+.. code-block:: bash
+
+   flowcept-harness install --harness opencode
+   # prints: mkdir -p .opencode/plugin && ln -s '<site-packages>/flowcept/agents/cli_harness/opencode/flowcept.js' .opencode/plugin/flowcept.js
+
+Set ``FLOWCEPT_HARNESS_CMD`` if ``flowcept-harness`` is not on OpenCode's
+``PATH``.
 
 Quick start: Claude Agent SDK
 -----------------------------
@@ -165,7 +201,90 @@ walk from a bad edit back to the prompt that caused it.
 Model invocations are recorded at whatever granularity the source can see. A
 hook cannot observe individual API calls, so hook-based capture records one
 invocation per turn; SDK and OTel capture record both. ``granularity`` in
-``custom_metadata`` says which you are looking at.
+``custom_metadata`` says which you are looking at. Each invocation carries the
+prompt (``used.prompt``), the response (``generated.response``) and, when the
+model exposes it, its reasoning (``generated.reasoning``; see below).
+
+Model reasoning
+---------------
+
+The model's visible reasoning (its "thinking") is captured alongside the
+response it explains, as ``generated.reasoning`` on the
+``ai_model_invocation`` task (turn and call granularity) and on a subagent's
+workflow. ``custom_metadata`` carries ``has_reasoning``, ``reasoning_chars``
+and ``reasoning_redacted_blocks``, so you can filter on reasoning without
+loading the text. ``analyze_agent_behavior`` reports, per agent,
+``invocations_with_reasoning`` and ``reasoning_chars``.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Source
+     - Where the reasoning comes from
+   * - Claude Code
+     - Hook payloads carry no thinking, so on ``Stop`` / ``SubagentStop`` the
+       hook reads the current turn's thinking blocks from the session
+       transcript (``transcript_path`` / ``agent_transcript_path``). Claude
+       Code fires ``Stop`` before it writes the turn's last entries, so the
+       hook waits (bounded, well inside the hook timeout) for them.
+   * - Codex CLI
+     - Codex hooks carry no reasoning; it is read from the rollout file named
+       by ``transcript_path`` (``reasoning`` items with summaries).
+   * - Gemini CLI
+     - Gemini CLI hooks carry no reasoning; it is read from the session file
+       named by ``transcript_path`` (each ``gemini`` message's ``thoughts``).
+   * - OpenCode
+     - The bridge plugin collects the ``reasoning`` message parts of the turn
+       and sends them with the response when the session goes idle.
+   * - Claude Agent SDK
+     - ``ThinkingBlock`` content in the message stream.
+   * - OpenAI Agents SDK
+     - ``reasoning`` output items (summaries) on response spans,
+       ``reasoning_content`` on generation spans.
+   * - LangChain / LangGraph
+     - ``thinking`` / ``reasoning`` content blocks, or ``reasoning_content`` /
+       ``reasoning`` in ``additional_kwargs``.
+   * - OpenTelemetry
+     - ``reasoning`` parts in ``gen_ai.output.messages``, or a flat
+       ``gen_ai.reasoning.content`` attribute.
+   * - Cursor and other CLIs
+     - A ``reasoning`` field mapped by the JSON profile (defaults include
+       ``reasoning``, ``thinking``, ``reasoning_content``), reasoning blocks
+       inside the response, or a ``transcript_path`` in the Claude Code,
+       Codex or Gemini CLI format.
+   * - ``SessionTracer``
+     - ``turn_end(..., reasoning=...)`` and ``llm_call(..., reasoning=...)``.
+
+The agentic framework plugins (Academy, AutoGen, CrewAI, LangGraph) record
+reasoning on their own ``llm_call`` tasks as ``generated.thinking_text``:
+Claude thinking from ``FlowceptAnthropicClient`` / ``anthropic_chat``, and
+``reasoning_content`` from OpenAI-compatible servers (DeepSeek, vLLM, Ollama)
+via ``openai_chat``. See :doc:`agent_plugins`.
+
+Only reasoning the provider makes *visible* can be recorded. Redacted or
+encrypted reasoning -- Claude ``redacted_thinking``, OpenAI reasoning items
+with an empty summary, thinking a harness did not keep in its transcript -- is
+counted in ``reasoning_redacted_blocks`` but has no text. To get text, enable
+it at the source:
+
+- Claude models: extended thinking (some newer models need adaptive thinking
+  with ``display: "summarized"``).
+- OpenAI reasoning models: ``reasoning={"summary": "auto"}`` (or
+  ``"detailed"``). Expect some calls to return an empty summary anyway.
+- Codex: ``model_reasoning_summary`` in ``config.toml``.
+- Claude Code: interactive sessions and ``claude -p --output-format
+  stream-json`` keep thinking text in the transcript; plain ``claude -p``
+  (text output) keeps only an empty, signed block.
+
+Reasoning is sanitized like any other text (credential redaction, the
+``FLOWCEPT_HARNESS_MAX_STR`` limit, 4000 characters by default -- raise it to
+keep long reasoning whole). Set ``FLOWCEPT_HARNESS_CAPTURE_REASONING=0`` to
+keep only its size and digest; this also skips the transcript reads.
+
+Verified end to end (December 2026): Claude Code 2.1.238, Codex CLI 0.175,
+OpenCode 1.19, the Claude Agent SDK, the OpenAI Agents SDK, LangChain,
+LangGraph and the four framework plugins against live models; Gemini CLI 0.73
+against a local stand-in for the Gemini API.
 
 The buffer / flush model
 ------------------------
@@ -299,6 +418,9 @@ important ones:
    * - ``FLOWCEPT_HARNESS_CAPTURE_PROMPTS``
      - ``1``
      - Off stores prompt digests only.
+   * - ``FLOWCEPT_HARNESS_CAPTURE_REASONING``
+     - ``1``
+     - Off stores the size and digest of the model's reasoning, not the text.
    * - ``FLOWCEPT_HARNESS_ONLINE``
      - ``0``
      - Publish to the Flowcept MQ as you go.

@@ -1021,6 +1021,14 @@ def openai_chat(
 
     choice = response.choices[0]
     text = choice.message.content or ""
+    # OpenAI-compatible servers (DeepSeek, vLLM, Ollama, ...) return the
+    # model's reasoning beside the content; OpenAI itself does not.
+    _extra = getattr(choice.message, "model_extra", None) or {}
+    reasoning_text = (
+        getattr(choice.message, "reasoning_content", None) or _extra.get("reasoning_content") or _extra.get("reasoning")
+    )
+    if not isinstance(reasoning_text, str):
+        reasoning_text = None
     usage = response.usage or {}
 
     usage_dict: dict = {}
@@ -1069,6 +1077,7 @@ def openai_chat(
             "tools_provided": [t.get("function", {}).get("name") for t in (tools or [])],
             "tool_choice": tool_choice,
             "text": text,
+            **({"thinking_text": reasoning_text} if reasoning_text else {}),
             "finish_reason": choice.finish_reason,
             "tool_calls": tool_calls,
             "system_fingerprint": getattr(response, "system_fingerprint", None),

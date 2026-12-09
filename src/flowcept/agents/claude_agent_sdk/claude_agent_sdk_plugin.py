@@ -26,6 +26,7 @@ import json
 from typing import Any
 
 from flowcept.agents.harness.config import Config
+from flowcept.agents.harness.reasoning import SEPARATOR
 from flowcept.agents.harness.tracer import SessionTracer
 
 #: The tool the assistant uses to spawn a subagent. It gets a nested workflow
@@ -58,6 +59,10 @@ class ClaudeAgentTracer:
         #: tool_use_id of Task calls, which also own a subagent workflow.
         self._subagents: dict[str, str] = {}
         self._text: list[str] = []
+        #: Visible reasoning of the open turn (``ThinkingBlock.thinking``), and
+        #: how many thinking blocks arrived without text.
+        self._thinking: list[str] = []
+        self._thinking_redacted = 0
         #: Whether any record has been written yet. Until it has, the session
         #: id is still negotiable; see :meth:`_adopt_session_id`.
         self._emitted = False
@@ -90,6 +95,8 @@ class ClaudeAgentTracer:
         """Open a turn for a user prompt."""
         self._emitted = True
         self._text = []
+        self._thinking = []
+        self._thinking_redacted = 0
         self._open_turn = True
         self._pending_prompt = None
         self.tracer.prompt(prompt)
@@ -121,6 +128,20 @@ class ClaudeAgentTracer:
             self.begin_turn(self._pending_prompt)
 
         for block in _blocks(message):
+            # ThinkingBlock(thinking, signature) / RedactedThinkingBlock(data).
+            # Checked first: neither has `text`, and a ThinkingBlock must not be
+            # mistaken for a tool call.
+            thinking = getattr(block, "thinking", None)
+            if isinstance(thinking, str):
+                if thinking.strip():
+                    self._thinking.append(thinking)
+                else:
+                    self._thinking_redacted += 1
+                continue
+            if type(block).__name__ == "RedactedThinkingBlock" or getattr(block, "type", None) == "redacted_thinking":
+                self._thinking_redacted += 1
+                continue
+
             text = getattr(block, "text", None)
             if isinstance(text, str):
                 self._text.append(text)
@@ -178,9 +199,17 @@ class ClaudeAgentTracer:
         if getattr(message, "is_error", False):
             error = _as_text(response) or "the SDK reported an error result"
 
-        self.tracer.turn_end(response=response, usage=usage, error=error)
+        self.tracer.turn_end(response=response, usage=usage, error=error, **self._reasoning_fields())
         self._open_turn = False
         self._text = []
+        self._thinking = []
+        self._thinking_redacted = 0
+
+    def _reasoning_fields(self) -> dict[str, Any]:
+        return {
+            "reasoning": SEPARATOR.join(self._thinking) or None,
+            "reasoning_redacted": self._thinking_redacted or None,
+        }
 
     def _on_system(self, message: Any) -> None:
         subtype = getattr(message, "subtype", None)
@@ -222,7 +251,7 @@ class ClaudeAgentTracer:
             self.tracer.subagent_stop(ref, error="never returned a result")
         self._subagents.clear()
         if self._open_turn:
-            self.tracer.turn_end(response="".join(self._text) or None, error=error)
+            self.tracer.turn_end(response="".join(self._text) or None, error=error, **self._reasoning_fields())
             self._open_turn = False
         self.tracer.end(source="error" if error else "completed")
 

@@ -1,7 +1,7 @@
 # AI coding harness provenance (`flowcept.agents.harness`)
 
-Capture what an AI coding harness actually did — prompts, turns, tool calls,
-subagents — as [Flowcept](https://github.com/ORNL/flowcept) provenance.
+Capture what an AI coding harness actually did — prompts, turns, the model's
+reasoning, tool calls, subagents — as [Flowcept](https://github.com/ORNL/flowcept) provenance.
 
 This package is the shared capture core; the per-harness plugin modules live
 beside it under `flowcept/agents/` (`claude_code/`, `cli_harness/`, `otel/`,
@@ -22,7 +22,8 @@ Supported sources:
 | Source | How |
 | --- | --- |
 | Claude Code | plugin (hooks), or hooks in `settings.json` |
-| Codex CLI, Gemini CLI, Cursor, OpenCode | generic hook adapter + a JSON profile |
+| Codex CLI, Gemini CLI, Cursor | generic hook adapter + a JSON profile |
+| OpenCode | bridge plugin (`cli_harness/opencode/flowcept.js`) + the `opencode` profile |
 | Anything emitting OpenTelemetry GenAI spans | span exporter, or ingest exported spans |
 | Claude Agent SDK | `trace_query`, or feed the message stream to a tracer |
 | OpenAI Agents SDK | a tracing processor |
@@ -76,6 +77,18 @@ and are plain JSON: a map from the harness's event names to normalized ones,
 and a map from its payload fields to ours. Adding a harness means adding a file,
 not writing code. `--profile` also accepts a path, so a profile can live outside
 the package while you iterate on it.
+
+- **Codex CLI** — put the command in `$CODEX_HOME/hooks.json` (same shape as
+  Claude Code's `hooks`, events `SessionStart`, `UserPromptSubmit`,
+  `PreToolUse`, `PostToolUse`, `Stop`) and trust the hooks once in Codex. Set
+  `model_reasoning_summary` in Codex's `config.toml` to get reasoning text.
+- **Gemini CLI** — add `flowcept-harness hook --harness gemini_cli --profile
+  gemini` under `hooks` in `~/.gemini/settings.json` for `SessionStart`,
+  `BeforeAgent`, `BeforeTool`, `AfterTool`, `AfterAgent`, `SessionEnd`.
+- **OpenCode** — OpenCode loads JavaScript plugins rather than running hooks.
+  `flowcept-harness install --harness opencode` prints the command that links
+  the bridge plugin into `.opencode/plugin/`. Set `FLOWCEPT_HARNESS_CMD` if
+  `flowcept-harness` is not on OpenCode's `PATH`.
 
 ## Quick start: OpenTelemetry
 
@@ -158,6 +171,37 @@ hook cannot observe individual API calls, so hook-based capture records one
 invocation per turn; SDK and OTel capture record both. `granularity` in
 `custom_metadata` says which you are looking at.
 
+### Model reasoning
+
+The model's visible reasoning ("thinking") is stored next to the response it
+explains: `generated.reasoning` on turn and model-call tasks and on subagent
+workflows, with `has_reasoning`, `reasoning_chars` and
+`reasoning_redacted_blocks` in `custom_metadata`. All sources go through
+[`reasoning.py`](reasoning.py), which is stdlib-only like the rest of the
+capture path.
+
+| Source | Where the reasoning comes from |
+| --- | --- |
+| Claude Code | thinking blocks of the turn, read from `transcript_path` on `Stop` (the hook waits briefly: Claude Code fires `Stop` before it writes the turn) |
+| Codex CLI | `reasoning` summary items in the rollout file named by `transcript_path` |
+| Gemini CLI | `thoughts` of the turn's `gemini` messages in the session file named by `transcript_path` |
+| OpenCode | `reasoning` message parts, sent by the bridge plugin at turn end |
+| Claude Agent SDK | `ThinkingBlock`s in the stream |
+| OpenAI Agents SDK | `reasoning` summary items on response spans; `reasoning_content` on generation spans |
+| LangChain / LangGraph | `thinking` / `reasoning` content blocks; `reasoning_content` in `additional_kwargs` |
+| OpenTelemetry | `reasoning` parts in `gen_ai.output.messages`, or `gen_ai.reasoning.content` |
+| other CLIs | a profile-mapped `reasoning` field, reasoning blocks in the response, or a supported `transcript_path` |
+| `SessionTracer` | `turn_end(..., reasoning=...)`, `llm_call(..., reasoning=...)` |
+
+Only visible reasoning has text. Encrypted or withheld reasoning (Claude
+`redacted_thinking`, an OpenAI reasoning item with an empty summary, plain
+`claude -p` text mode, which keeps only a signed empty block) is counted in
+`reasoning_redacted_blocks`. Ask the model for it at the source: extended
+thinking for Claude, `reasoning={"summary": "auto"}` for OpenAI reasoning
+models, `model_reasoning_summary` for Codex. Reasoning is redacted and
+truncated like other text (`FLOWCEPT_HARNESS_MAX_STR`, default 4000);
+`FLOWCEPT_HARNESS_CAPTURE_REASONING=0` keeps only its size and digest.
+
 ### Linking to other capture systems
 
 Harness sessions can point back at provenance emitted by the agent-framework
@@ -211,6 +255,7 @@ file, a plugin's `userConfig`, or a shell profile.
 | `FLOWCEPT_HARNESS_MAX_STR` | `4000` | Max characters per captured string. |
 | `FLOWCEPT_HARNESS_REDACT` | `1` | Redact credential-shaped keys and literals. |
 | `FLOWCEPT_HARNESS_CAPTURE_PROMPTS` | `1` | Off stores prompt digests only. |
+| `FLOWCEPT_HARNESS_CAPTURE_REASONING` | `1` | Record the model's visible reasoning ("thinking") on turn and LLM-call tasks; off stores size and digest only. |
 | `FLOWCEPT_HARNESS_CAPTURE_TOOL_RESULTS` | `1` | Off stores inputs but not outputs. |
 | `FLOWCEPT_HARNESS_SOURCE_AGENT_ID` | *(unset)* | Link tasks to another system's task/agent id. |
 | `FLOWCEPT_HARNESS_ONLINE` | `0` | Publish to the Flowcept MQ as you go. |
@@ -289,7 +334,9 @@ Tests drive the real thing wherever there is one: the Flowcept interop tests
 run against installed flowcept, the MCP tests run a real stdio client
 handshake, and the OTel exporter test runs through a real tracer provider. The
 SDK wrappers are tested against payload-shaped objects, since duck-typing is
-the contract they are written to.
+the contract they are written to, and again against the real SDK types
+(`test_reasoning_real_sdks.py`; skipped when an SDK is not installed). The
+OpenCode bridge plugin is exercised under Node when `node` is available.
 
 ## Layout
 
@@ -302,12 +349,14 @@ src/flowcept/agents/
     ids.py                 deterministic UUIDv5 ids, so separate processes agree
     emit.py                JSONL buffers, locking, and online publishing
     sanitize.py            redaction, truncation, JSON-safety
+    reasoning.py           reasoning extraction (content blocks, transcripts)
     state.py               locked per-session state
     tracer.py              SessionTracer, for agents you write yourself
     cli.py                 the command line
     mcp_server.py          provenance as MCP tools
   claude_code/             Claude Code hook adapter
-  cli_harness/             profile-driven adapter (+ profiles/: codex, gemini, cursor, opencode)
+  cli_harness/             profile-driven adapter (+ profiles/: codex, gemini, cursor, opencode;
+                           opencode/flowcept.js: the OpenCode bridge plugin)
   otel/                    OTel GenAI span exporter and ingest
   claude_agent_sdk/        trace_query wrapper
   openai_agents/           tracing processor

@@ -46,6 +46,8 @@ SKILL.md
 SKILLS.md
 **/SKILL.md
 **/SKILLS.md
+# ...except the skills shipped with the Flowcept plugin (tests read them).
+!plugins/flowcept/skills/**/SKILL.md
 .cursor/rules/
 .claude/
 input_data/

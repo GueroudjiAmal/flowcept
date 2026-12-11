@@ -39,6 +39,7 @@ from typing import Any
 from uuid import UUID
 
 from flowcept.agents.harness.config import Config
+from flowcept.agents.harness.reasoning import SEPARATOR, Reasoning
 from flowcept.agents.harness.tracer import SessionTracer
 
 
@@ -74,6 +75,10 @@ class FlowceptCallbackHandler:
         #: run_id -> model name, likewise for LLM runs.
         self._models: dict[str, str | None] = {}
         self._prompts: dict[str, str | None] = {}
+        #: Reasoning of every model call inside the open turn, so the turn
+        #: record carries the whole chain of thought behind its response.
+        self._turn_reasoning: list[str] = []
+        self._turn_reasoning_redacted = 0
 
     # -- chains / graphs -----------------------------------------------------
 
@@ -149,10 +154,16 @@ class FlowceptCallbackHandler:
         """Record the completed LLM run as an ``ai_model_invocation`` task."""
         key = _key(run_id)
         model, usage = _llm_result_details(response)
+        reasoning, redacted = _generations_reasoning(response)
+        if reasoning:
+            self._turn_reasoning.append(reasoning)
+        self._turn_reasoning_redacted += redacted
         self.tracer.llm_call(
             model=model or self._models.pop(key, None),
             prompt=self._prompts.pop(key, None),
             response=_generations_text(response),
+            reasoning=reasoning,
+            reasoning_redacted=redacted or None,
             usage=usage,
             call_id=key,
         )
@@ -262,11 +273,20 @@ class FlowceptCallbackHandler:
 
     def _open_turn(self, key: str, prompt: str | None) -> None:
         self._turn_run = key
+        self._turn_reasoning = []
+        self._turn_reasoning_redacted = 0
         self.tracer.prompt(prompt, prompt_id=key)
 
     def _close_turn(self, *, response: str | None = None, error: str | None = None) -> None:
         self._turn_run = None
-        self.tracer.turn_end(response=response, error=error)
+        self.tracer.turn_end(
+            response=response,
+            error=error,
+            reasoning=SEPARATOR.join(self._turn_reasoning) or None,
+            reasoning_redacted=self._turn_reasoning_redacted or None,
+        )
+        self._turn_reasoning = []
+        self._turn_reasoning_redacted = 0
 
 
 # -- readers for langchain's loosely-typed callback payloads ------------------
@@ -335,6 +355,22 @@ def _generations_text(response: Any) -> str | None:
     message = _first_generation_attribute(response, "message")
     content = getattr(message, "content", None)
     return _as_text(content) if content is not None else None
+
+
+def _generations_reasoning(response: Any) -> tuple[str | None, int]:
+    """Reasoning on the first generation's message.
+
+    Covers Anthropic thinking blocks and LangChain's standard ``reasoning``
+    content blocks (in ``content``), ``reasoning_content`` (DeepSeek, Ollama,
+    vLLM) and OpenAI Responses ``reasoning`` summaries (in
+    ``additional_kwargs``).
+    """
+    message = _first_generation_attribute(response, "message")
+    if message is None:
+        return None, 0
+    acc = Reasoning()
+    acc.add_message(message)
+    return acc.text, acc.redacted
 
 
 def _first_generation_attribute(response: Any, attribute: str) -> Any:

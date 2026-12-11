@@ -28,6 +28,8 @@ _FIELDS = (
     "prompt_id",
     "prompt",
     "response",
+    "reasoning",
+    "reasoning_redacted",
     "tool_name",
     "tool_use_id",
     "tool_input",
@@ -75,6 +77,14 @@ class HarnessEvent:
         Hook adapters read it from the ``flowcept_source_agent_id`` payload
         key; ``FLOWCEPT_HARNESS_SOURCE_AGENT_ID`` is the env fallback, and the
         payload key wins.
+    reasoning:
+        The model's visible reasoning ("thinking") behind ``response``, for
+        turn-end, LLM-call and subagent-stop events. Adapters extract it with
+        :mod:`flowcept.agents.harness.reasoning`.
+    reasoning_redacted:
+        How many reasoning blocks the provider returned without visible text
+        (encrypted, redacted, or summarized away). Lets a query tell "reasoned
+        but hidden" from "did not reason".
     raw:
         The untouched source event, kept in ``custom_metadata.raw_event``.
     """
@@ -97,6 +107,8 @@ class HarnessEvent:
         prompt_id: str | None = None,
         prompt: str | None = None,
         response: str | None = None,
+        reasoning: str | None = None,
+        reasoning_redacted: int | None = None,
         tool_name: str | None = None,
         tool_use_id: str | None = None,
         tool_input: Any = None,
@@ -125,6 +137,8 @@ class HarnessEvent:
         self.prompt_id = prompt_id
         self.prompt = prompt
         self.response = response
+        self.reasoning = reasoning
+        self.reasoning_redacted = reasoning_redacted
         self.tool_name = tool_name
         self.tool_use_id = tool_use_id
         self.tool_input = tool_input

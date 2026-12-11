@@ -435,9 +435,20 @@ def cmd_install(args, config: Config) -> int:
             for event in events
         }
         print(json.dumps({"hooks": hooks}, indent=2))
+    elif args.harness == "opencode":
+        # OpenCode loads JavaScript plugins instead of running hook commands;
+        # the bridge plugin forwards its events to `flowcept-harness hook`.
+        import shlex
+        from pathlib import Path
+
+        bridge = Path(__file__).resolve().parent.parent / "cli_harness" / "opencode" / "flowcept.js"
+        print("OpenCode loads plugins, not hook commands. Install the Flowcept bridge plugin:\n")
+        print(f"  mkdir -p .opencode/plugin && ln -s {shlex.quote(str(bridge))} .opencode/plugin/flowcept.js")
+        print("\n(or link it into ~/.config/opencode/plugin/ for every project).")
+        print("Set FLOWCEPT_HARNESS_CMD if flowcept-harness is not on OpenCode's PATH.")
     else:
         print(f"Set the hook command for {args.harness} to:\n")
-        print(f"  flowcept-harness hook --harness {args.harness}")
+        print(f"  flowcept-harness hook --harness {args.harness} --profile {args.harness}")
     return OK
 
 

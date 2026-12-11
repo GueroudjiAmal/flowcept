@@ -29,6 +29,7 @@ from typing import Any
 
 from flowcept.agents.harness.config import Config
 from flowcept.agents.harness.events import HarnessEvent
+from flowcept.agents.harness.reasoning import extract_reasoning_detail, transcript_turn_reasoning
 from flowcept.agents.harness.recorder import Recorder
 from flowcept.agents.harness.runtime import log_error, project_dir_from_env
 from flowcept.agents.harness.vocab import EventKind
@@ -60,6 +61,21 @@ DEFAULT_FIELDS: dict[str, list[str]] = {
     "message": ["message", "notification", "text"],
     "call_id": ["request_id", "requestId", "response_id", "generation_id"],
     "usage": ["usage", "token_usage", "tokenUsage", "tokens"],
+    # Plain text is taken as-is; a block list / message is searched for
+    # thinking or reasoning parts.
+    # Where the harness keeps its session transcript. When a turn-end payload
+    # carries no reasoning, it is read from here (Claude Code and Codex
+    # transcript formats are understood).
+    "transcript_path": ["transcript_path", "transcriptPath", "rollout_path"],
+    "reasoning": [
+        "reasoning",
+        "reasoning_text",
+        "reasoningText",
+        "reasoning_content",
+        "thinking",
+        "thoughts",
+        "last_agent_reasoning",
+    ],
 }
 
 #: Event names seen in the wild, mapped onto normalized kinds. Matching is
@@ -267,7 +283,10 @@ def to_event(
     if kind in (EventKind.PROMPT, EventKind.TURN_END, EventKind.LLM_CALL, EventKind.SUBAGENT_START):
         normalized.prompt = _as_text(_pick(payload, profile.keys_for("prompt")))
     if kind in (EventKind.TURN_END, EventKind.LLM_CALL, EventKind.SUBAGENT_STOP):
-        normalized.response = _as_text(_pick(payload, profile.keys_for("response")))
+        raw_response = _pick(payload, profile.keys_for("response"))
+        normalized.response = _as_text(raw_response)
+        normalized.reasoning, redacted = _reasoning(_pick(payload, profile.keys_for("reasoning")), raw_response)
+        normalized.reasoning_redacted = redacted or None
     if kind in (EventKind.TOOL_PRE, EventKind.TOOL_POST, EventKind.TOOL_ERROR):
         normalized.tool_name = _as_text(_pick(payload, profile.keys_for("tool_name")))
         normalized.tool_use_id = _as_text(_pick(payload, profile.keys_for("tool_use_id")))
@@ -279,6 +298,25 @@ def to_event(
             setattr(normalized, key, value)
 
     return normalized
+
+
+def _reasoning(explicit: Any, response: Any) -> tuple[str | None, int]:
+    """Reasoning from the profile's ``reasoning`` keys, else from the response.
+
+    A string under a reasoning key is reasoning by definition. Anything else
+    (a block list, a message dict, or a response made of content blocks) is
+    searched for thinking/reasoning parts.
+    """
+    if isinstance(explicit, str) and explicit.strip():
+        text, redacted = extract_reasoning_detail(explicit)
+        return (text or explicit), redacted
+    for value in (explicit, response):
+        if value is None or (isinstance(value, str) and value.strip()[:1] not in ("[", "{")):
+            continue
+        text, redacted = extract_reasoning_detail(value)
+        if text or redacted:
+            return text, redacted
+    return None, 0
 
 
 def handle(
@@ -294,5 +332,23 @@ def handle(
     normalized = to_event(payload, harness=harness, profile=loaded, event=event)
     if normalized is None:
         return []
+    if (
+        config.capture_reasoning
+        and normalized.kind in (EventKind.TURN_END, EventKind.SUBAGENT_STOP)
+        and normalized.reasoning is None
+        and not normalized.reasoning_redacted
+    ):
+        transcript = _as_text(_pick(payload, loaded.keys_for("transcript_path")))
+        if transcript:
+            # Same bounded wait as the Claude Code adapter: a Stop hook can run
+            # before the transcript holds the turn's final entries.
+            text, redacted = transcript_turn_reasoning(
+                transcript,
+                subagent=normalized.kind == EventKind.SUBAGENT_STOP,
+                expect_text=normalized.response,
+                wait_s=min(0.8, config.timeout_ms * 0.4 / 1000.0),
+            )
+            normalized.reasoning = text
+            normalized.reasoning_redacted = redacted or None
     recorder = Recorder(config, on_error=lambda msg: log_error(config, msg))
     return recorder.record(normalized)

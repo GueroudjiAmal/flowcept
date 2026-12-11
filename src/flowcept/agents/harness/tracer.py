@@ -131,10 +131,11 @@ class SessionTracer:
         response: str | None = None,
         *,
         usage: dict[str, Any] | None = None,
+        reasoning: str | None = None,
         **fields: Any,
     ):
-        """Close the open turn with the assistant's answer."""
-        return self.event(EventKind.TURN_END, response=response, usage=usage, **fields)
+        """Close the open turn with the assistant's answer and the reasoning behind it."""
+        return self.event(EventKind.TURN_END, response=response, usage=usage, reasoning=reasoning, **fields)
 
     def llm_call(
         self,
@@ -142,6 +143,7 @@ class SessionTracer:
         model: str | None = None,
         prompt: str | None = None,
         response: str | None = None,
+        reasoning: str | None = None,
         usage: dict[str, Any] | None = None,
         call_id: str | None = None,
         started_at: float | None = None,
@@ -158,6 +160,7 @@ class SessionTracer:
             model=model or self.model,
             prompt=prompt,
             response=response,
+            reasoning=reasoning,
             usage=usage,
             call_id=call_id,
             started_at=started_at,

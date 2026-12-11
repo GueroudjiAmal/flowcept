@@ -1,6 +1,11 @@
 import threading
 import unittest
 
+import pytest
+
+# Optional extra (`pip install flowcept[diaspora]`); not part of `[all]`.
+pytest.importorskip("diaspora_stream")
+
 from flowcept.commons.daos.mq_dao.mq_dao_diaspora import MQDaoDiaspora
 
 

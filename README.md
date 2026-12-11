@@ -273,7 +273,14 @@ All four plugins export `openai_chat` and `anthropic_chat` from their respective
 | LLM calls (Anthropic) | ✓ | ✓ | ✓ | ✓ |
 | Token usage | ✓ | ✓ | ✓ | ✓ |
 | Agent ID on LLM calls | ✓ | ✓ | ✓ | ✓ |
+| Model reasoning (`generated.thinking_text`) | ✓ | ✓ | ✓ | ✓ |
 | Automatic agent wrapping | ✓ | ✓ | — | ✓ |
+
+Model reasoning is Claude thinking (via `FlowceptAnthropicClient` /
+`anthropic_chat`, with extended thinking enabled) and `reasoning_content` from
+OpenAI-compatible servers such as DeepSeek, vLLM and Ollama (via
+`openai_chat`). OpenAI's own Chat Completions API returns only reasoning token
+counts.
 
 ### Provenance record types per plugin
 
@@ -378,7 +385,7 @@ Runnable examples for each framework are in [`examples/agents/`](examples/agents
 ## AI Coding Harness Provenance Plugins
 
 Flowcept also captures what an **AI coding harness** actually did — prompts, turns,
-tool calls, subagents — as PROV-AGENT provenance. An agentic coding session is a
+the model's reasoning, tool calls, subagents — as PROV-AGENT provenance. An agentic coding session is a
 workflow: a prompt causes a turn, a turn causes tool calls, a tool call edits a
 file. These plugins write that structure into Flowcept's own record format, so
 "which prompt produced this bad edit?" becomes a query instead of a scroll
@@ -387,7 +394,8 @@ through a transcript.
 | Source | Plugin |
 | --- | --- |
 | Claude Code | [`plugins/flowcept`](plugins/flowcept) (Claude Code plugin), or hooks in `settings.json` |
-| Codex CLI, Gemini CLI, Cursor, OpenCode | [`flowcept.agents.cli_harness`](src/flowcept/agents/cli_harness/) — one JSON profile per harness |
+| Codex CLI, Gemini CLI, Cursor | [`flowcept.agents.cli_harness`](src/flowcept/agents/cli_harness/) — one JSON profile per harness |
+| OpenCode | [`cli_harness/opencode/flowcept.js`](src/flowcept/agents/cli_harness/opencode/flowcept.js) bridge plugin + the `opencode` profile |
 | Anything emitting OpenTelemetry GenAI spans | [`flowcept.agents.otel`](src/flowcept/agents/otel/) span exporter (`pip install flowcept[harness_otel]`) |
 | Claude Agent SDK | [`flowcept.agents.claude_agent_sdk`](src/flowcept/agents/claude_agent_sdk/) `trace_query` (`pip install flowcept[harness_claude_sdk]`) |
 | OpenAI Agents SDK | [`flowcept.agents.openai_agents`](src/flowcept/agents/openai_agents/) tracing processor |
@@ -424,6 +432,24 @@ flowcept-harness hook --harness codex --profile codex
 
 Profiles live in [`src/flowcept/agents/cli_harness/profiles/`](src/flowcept/agents/cli_harness/profiles/)
 and are plain JSON — adding a harness means adding a file, not writing code.
+Codex reads the command from `$CODEX_HOME/hooks.json`, Gemini CLI from `hooks`
+in `~/.gemini/settings.json` (`--harness gemini_cli --profile gemini`).
+OpenCode loads plugins instead of hooks: `flowcept-harness install --harness
+opencode` prints the command that links Flowcept's bridge plugin into a project.
+
+### Model reasoning
+
+Every source records the model's visible reasoning ("thinking") next to the
+response it explains, as `generated.reasoning`, with `has_reasoning`,
+`reasoning_chars` and `reasoning_redacted_blocks` in `custom_metadata`. Hook-based
+harnesses (Claude Code, Codex, Gemini CLI) read it from their session
+transcript, OpenCode's bridge plugin forwards its `reasoning` parts, and the
+SDK/OTel adapters take it from thinking blocks, reasoning summaries, or
+`reasoning_content`. Only reasoning the provider exposes has text: ask for it
+at the source (extended thinking for Claude, `reasoning={"summary": "auto"}` for
+OpenAI reasoning models, `model_reasoning_summary` for Codex). Withheld or
+encrypted reasoning is counted, not stored. `FLOWCEPT_HARNESS_CAPTURE_REASONING=0`
+keeps only its size and digest. Details: [`docs/harness_plugins.rst`](docs/harness_plugins.rst).
 
 ### Quick start: in-process capture
 

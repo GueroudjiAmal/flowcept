@@ -79,7 +79,9 @@ inspect with the `flowcept-harness` CLI (`sessions`, `show`, `status`,
 - `claude_code/`: Claude Code hook adapter (used by the `plugins/flowcept`
   Claude Code plugin, or by hooks in `settings.json`).
 - `cli_harness/`: profile-driven adapter for other CLI harnesses;
-  `profiles/` ships `codex`, `gemini`, `cursor`, `opencode` JSON profiles.
+  `profiles/` ships `codex`, `gemini`, `cursor`, `opencode` JSON profiles, and
+  `opencode/flowcept.js` is the OpenCode bridge plugin (OpenCode loads
+  JavaScript plugins instead of running hooks).
 - `claude_agent_sdk/`: `trace_query` — a drop-in for `claude_agent_sdk.query`
   (`pip install "flowcept[harness_claude_sdk]"`).
 - `openai_agents/`: `FlowceptTraceProcessor` + `install()` — a tracing
@@ -88,6 +90,12 @@ inspect with the `flowcept-harness` CLI (`sessions`, `show`, `status`,
   handler that records turns, model calls, and tool calls.
 - `otel/`: `FlowceptSpanExporter` and `ingest_file()` for OpenTelemetry GenAI
   spans (`pip install "flowcept[harness_otel]"`).
+
+Every source records the model's visible **reasoning** next to the response
+(`generated.reasoning`, plus `has_reasoning` / `reasoning_chars` /
+`reasoning_redacted_blocks` in `custom_metadata`); hook-based harnesses read
+it from their session transcript (`harness/reasoning.py`). The framework
+plugins store it on `llm_call` tasks as `generated.thinking_text`.
 
 Docs: `docs/harness_plugins.rst`. Example:
 `examples/agents/harness/harness_example.py`.
@@ -237,6 +245,9 @@ Flowcept.db.task_query(filter={"subtype": "ai_model_invocation", "agent_id": my_
 
 # All tool executions in a chat session (workflow)
 Flowcept.db.task_query(filter={"subtype": "agent_tool", "workflow_id": thread_id})
+
+# Model invocations that carried reasoning (harness capture)
+Flowcept.db.task_query(filter={"subtype": "ai_model_invocation", "custom_metadata.has_reasoning": True})
 ```
 
 The UI uses `subtype` to display AI agent workflows differently from regular

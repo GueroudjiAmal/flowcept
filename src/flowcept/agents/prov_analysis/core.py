@@ -108,6 +108,22 @@ def _task_usage(record: Dict[str, Any]) -> Dict[str, float]:
     return usage
 
 
+def _task_reasoning(record: Dict[str, Any]) -> tuple:
+    """``(has_reasoning, visible_chars)`` for a model-invocation record.
+
+    Harness records flag it in ``custom_metadata`` (``has_reasoning``,
+    ``reasoning_chars``) and store the text in ``generated.reasoning``;
+    framework plugins store Anthropic thinking as ``generated.thinking_text``.
+    """
+    meta = _custom_metadata(record)
+    generated = record.get("generated") if isinstance(record.get("generated"), dict) else {}
+    text = generated.get("reasoning") or generated.get("thinking_text")
+    chars = meta.get("reasoning_chars")
+    if not isinstance(chars, int):
+        chars = len(text) if isinstance(text, str) else 0
+    return bool(meta.get("has_reasoning") or text), chars
+
+
 def _sum_usage(tasks: List[Dict[str, Any]]) -> Dict[str, Any]:
     totals: Dict[str, float] = {}
     tasks_with_usage = 0
@@ -299,8 +315,9 @@ def analyze_agent_behavior(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Profile agent behavior per agent/session.
 
     For each agent (falling back to the session workflow when no ``agent_id``
-    is present): turns, tool calls by tool, LLM calls, token usage, and
-    avg/max task durations.  Session workflows and subagent counts are
+    is present): turns, tool calls by tool, LLM calls, token usage, how many
+    model invocations carried reasoning (and its visible size), and avg/max
+    task durations.  Session workflows and subagent counts are
     reported alongside.
 
     Parameters
@@ -331,9 +348,15 @@ def analyze_agent_behavior(records: List[Dict[str, Any]]) -> Dict[str, Any]:
                 "token_usage": {},
                 "n_tasks": 0,
                 "n_errors": 0,
+                "invocations_with_reasoning": 0,
+                "reasoning_chars": 0,
             },
         )
         entry["n_tasks"] += 1
+        has_reasoning, reasoning_chars = _task_reasoning(task)
+        if has_reasoning:
+            entry["invocations_with_reasoning"] += 1
+            entry["reasoning_chars"] += reasoning_chars
         if str(task.get("status")) == _STATUS_ERROR:
             entry["n_errors"] += 1
         subtype = str(task.get("subtype", ""))

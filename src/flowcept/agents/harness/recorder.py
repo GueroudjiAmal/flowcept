@@ -270,6 +270,10 @@ class Recorder:
         generated = None
         if response is not None:
             generated = {"response": self._prompt_value(response)}
+        # The turn-closing event carries the reasoning behind the response; a
+        # turn closed by something else (superseded, session end) has none.
+        if event.kind == EventKind.TURN_END:
+            generated = self._with_reasoning(event, generated, metadata)
 
         return prov.task_record(
             task_id=turn["task_id"],
@@ -309,7 +313,20 @@ class Recorder:
 
     def _on_tool_post(self, event: HarnessEvent, workflow_id: str, state):
         key = self._tool_key(event)
-        pending = state.pop_pending(key) or {}
+        pending = state.pop_pending(key)
+        if pending is None and not event.tool_use_id and event.tool_name:
+            # Harnesses without call ids (Gemini CLI) key each event by time, so
+            # pre and post never share a key. Pair with the oldest pending call
+            # of the same tool instead: tools of one name finish in order.
+            prefix = f"{event.tool_name}@"
+            candidates = sorted(
+                (k for k in (state.get("pending_tools") or {}) if k.startswith(prefix)),
+                key=lambda k: float(k[len(prefix) :]) if k[len(prefix) :].replace(".", "", 1).isdigit() else 0.0,
+            )
+            if candidates:
+                key = candidates[0]
+                pending = state.pop_pending(key)
+        pending = pending or {}
         task_id = ids.tool_task_id(workflow_id, key)
 
         turn = state.get("current_turn") or {}
@@ -386,14 +403,15 @@ class Recorder:
         turn = state.get("current_turn") or {}
         call_key = event.call_id or f"{event.timestamp}"
         usage = self.sanitizer.mapping(event.usage) if event.usage else None
-        metadata = self._clean_dict(
-            {
-                "granularity": "call",
-                "harness": event.harness,
-                "model": event.model or state.get("model"),
-                "llm_usage": usage,
-                "provider_request_id": event.call_id,
-            }
+        metadata = {
+            "granularity": "call",
+            "harness": event.harness,
+            "model": event.model or state.get("model"),
+            "llm_usage": usage,
+            "provider_request_id": event.call_id,
+        }
+        generated = self._with_reasoning(
+            event, self._clean_dict({"response": self._prompt_value(event.response)}), metadata
         )
         self._bump(state, "llm_calls")
         return [
@@ -407,8 +425,8 @@ class Recorder:
                 source_agent_id=self._source_agent_id(event),
                 parent_task_id=turn.get("task_id"),
                 used=self._clean_dict({"prompt": self._prompt_value(event.prompt)}),
-                generated=self._clean_dict({"response": self._prompt_value(event.response)}),
-                custom_metadata=metadata,
+                generated=generated,
+                custom_metadata=self._clean_dict(metadata),
                 status=vocab.STATUS_ERROR if event.error else vocab.STATUS_FINISHED,
                 started_at=event.started_at or event.timestamp,
                 ended_at=event.timestamp,
@@ -473,6 +491,10 @@ class Recorder:
             }
 
         agent_name = event.agent_name or sub.get("agent_name")
+        reasoning_meta: dict[str, Any] = {}
+        generated = self._with_reasoning(
+            event, self._clean_dict({"response": self._prompt_value(event.response)}), reasoning_meta
+        )
         self._supersede.add(sub["workflow_id"])
         return [
             prov.workflow_record(
@@ -483,12 +505,13 @@ class Recorder:
                 subtype=vocab.SUBAGENT_SESSION,
                 agent_id=sub.get("agent_id"),
                 used=self._clean_dict({"agent_type": agent_name, "prompt": sub.get("prompt")}),
-                generated=self._clean_dict({"response": self._prompt_value(event.response)}),
+                generated=generated,
                 custom_metadata=self._clean_dict(
                     {
                         "harness": event.harness,
                         "agent_type": agent_name,
                         "spawned_by_task_id": sub.get("task_id"),
+                        **reasoning_meta,
                     }
                 ),
                 started_at=sub.get("started_at"),
@@ -554,6 +577,31 @@ class Recorder:
         if not self.config.capture_prompts:
             return {"_summary": True, "chars": len(text), "sha256_16": ids.content_digest(text)}
         return self.sanitizer.value(text)
+
+    def _with_reasoning(self, event: HarnessEvent, generated, metadata: dict[str, Any]):
+        """Add the event's reasoning to ``generated`` and its shape to ``metadata``.
+
+        Reasoning is stored as an output of the invocation (``generated``), next
+        to the response it explains. ``has_reasoning`` / ``reasoning_chars`` /
+        ``reasoning_redacted_blocks`` go in metadata so queries can filter on
+        them without loading the text.
+        """
+        text = event.reasoning
+        redacted = event.reasoning_redacted or 0
+        if text is None and not redacted:
+            return generated
+        metadata["has_reasoning"] = True
+        if text is not None:
+            metadata["reasoning_chars"] = len(text)
+            if self.config.capture_reasoning and self.config.capture_prompts:
+                value = self.sanitizer.value(text)
+            else:
+                value = {"_summary": True, "chars": len(text), "sha256_16": ids.content_digest(text)}
+            generated = dict(generated or {})
+            generated["reasoning"] = value
+        if redacted:
+            metadata["reasoning_redacted_blocks"] = redacted
+        return generated
 
     def _raw(self, event: HarnessEvent):
         if not event.raw:

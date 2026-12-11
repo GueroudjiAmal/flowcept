@@ -10,7 +10,8 @@ and the **OpenAI Agents SDK**. Each plugin automatically captures:
 - **Inter-agent provenance** — parent/child relationships between agents and
   the tasks they spawn.
 - **LLM call provenance** — every OpenAI or Anthropic API call linked back to
-  the agent action that triggered it (model, prompt, tokens, latency).
+  the agent action that triggered it (model, prompt, tokens, latency), and the
+  model's reasoning when it exposes it (see *Model reasoning* below).
 
 The Academy, AutoGen, CrewAI, and LangGraph plugins emit Flowcept
 ``WorkflowObject`` / ``TaskObject`` records directly and can be auto-started
@@ -141,7 +142,10 @@ callbacks:
    graph.invoke(state, config={"callbacks": [FlowceptCallbackHandler(session_id="thread-42")]})
 
 Records go to the harness session buffer (see :doc:`harness_plugins` for the
-record model and where records are written).
+record model and where records are written). Model reasoning -- Anthropic
+``thinking`` blocks, LangChain ``reasoning`` blocks (including OpenAI Responses
+API summaries), and ``reasoning_content`` -- is stored as
+``generated.reasoning`` on each model call and on the turn.
 
 LangGraph
 ~~~~~~~~~
@@ -171,7 +175,9 @@ Register it once and nothing else changes:
    install()
 
 Like the LangChain handler, it records into the harness session buffer
-(see :doc:`harness_plugins`).
+(see :doc:`harness_plugins`). Reasoning summaries from response spans are
+stored as ``generated.reasoning``; request them with
+``ModelSettings(reasoning=Reasoning(effort=..., summary="auto"))``.
 
 What gets captured
 ------------------
@@ -221,6 +227,11 @@ For the four framework plugins (Academy, LangGraph, CrewAI, AutoGen):
      - ✓
      - ✓
      - ✓
+   * - Model reasoning (``generated.thinking_text``)
+     - ✓
+     - ✓
+     - ✓
+     - ✓
    * - Automatic agent wrapping
      - ✓
      - ✓
@@ -234,6 +245,27 @@ above for each hierarchy). All records carry ``campaign_id``,
 ``used`` (inputs) and ``generated`` (outputs) are present on records that
 represent computation (``academy_action``, node/graph records, LLM and tool
 calls); ``parent_task_id`` links child records to their enclosing parent.
+
+Model reasoning
+~~~~~~~~~~~~~~~
+
+The four framework plugins store the model's reasoning on the ``llm_call``
+task as ``generated.thinking_text``:
+
+- **Claude** — ``FlowceptAnthropicClient`` (wrapping ``anthropic.Anthropic`` /
+  ``AsyncAnthropic``) and the ``anthropic_chat`` helper record the text of
+  ``thinking`` blocks. Enable extended thinking on the request
+  (``thinking={"type": "enabled", "budget_tokens": ...}``).
+- **OpenAI-compatible servers** — the ``openai_chat`` helper records
+  ``reasoning_content`` (or ``reasoning``) from the response message, as
+  returned by DeepSeek, vLLM, Ollama and similar servers. OpenAI's own Chat
+  Completions API returns no reasoning text, only ``reasoning_tokens`` (kept
+  in ``usage``).
+
+The field is absent when the model returned no visible reasoning. The
+LangChain callback handler and the OpenAI Agents SDK processor use the
+harness record model instead and store reasoning as ``generated.reasoning``;
+see :doc:`harness_plugins` for the full list of sources.
 
 Cross-plugin composition
 ------------------------

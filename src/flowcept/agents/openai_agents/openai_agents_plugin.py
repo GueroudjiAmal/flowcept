@@ -33,6 +33,7 @@ import datetime
 from typing import Any
 
 from flowcept.agents.harness.config import Config
+from flowcept.agents.harness.reasoning import extract_reasoning_detail
 from flowcept.agents.harness.tracer import SessionTracer
 
 #: Span types recorded as tool executions.
@@ -153,10 +154,13 @@ class FlowceptTraceProcessor:
             )
         elif span_type in MODEL_SPANS:
             model, usage, output = _model_details(data)
+            reasoning, redacted = _reasoning_details(data)
             tracer.llm_call(
                 model=model,
                 prompt=_as_text(getattr(data, "input", None)),
                 response=output,
+                reasoning=reasoning,
+                reasoning_redacted=redacted or None,
                 usage=usage,
                 call_id=span_id,
                 started_at=started,
@@ -246,6 +250,33 @@ def _model_details(data: Any) -> tuple[str | None, dict[str, Any] | None, str | 
         output = output if output is not None else getattr(response, "output_text", None)
 
     return (model if isinstance(model, str) else None), usage, _as_text(output)
+
+
+def _reasoning_details(data: Any) -> tuple[str | None, int]:
+    """Reasoning from a generation or response span.
+
+    A ``response`` span holds the Responses API object, whose ``output`` list
+    has ``{"type": "reasoning", "summary": [...]}`` items (visible only when
+    the request asked for ``reasoning.summary``; otherwise just
+    ``encrypted_content``). A ``generation`` span holds chat-completions
+    output messages, which may carry ``reasoning_content``.
+    """
+    candidates = []
+    response = getattr(data, "response", None)
+    if response is not None:
+        candidates.append(getattr(response, "output", None))
+    candidates.append(getattr(data, "output", None))
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        if not isinstance(candidate, (list, tuple, dict, str)):
+            candidate = _as_json(candidate)
+        elif isinstance(candidate, (list, tuple)):
+            candidate = [item if isinstance(item, (dict, str)) else (_as_dict(item) or item) for item in candidate]
+        text, redacted = extract_reasoning_detail(candidate)
+        if text or redacted:
+            return text, redacted
+    return None, 0
 
 
 def _error_text(error: Any) -> str | None:
